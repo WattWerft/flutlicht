@@ -1,0 +1,190 @@
+# Flutlicht - Home Assistant package: feeds the lamp with real data.
+#
+# What it does
+#   - Tide level and tide speed from a water level sensor (for example the PEGELONLINE
+#     integration for German gauges, or any other sensor that reports the water level in cm)
+#   - Moon phase, calculated from the date (no extra integration needed)
+#   - Sea state from wind and gusts of a weather entity
+#   - Hours until the next high or low water, shown in the lettering
+#
+# How to install
+#   1. Enable packages in configuration.yaml (once):
+#        homeassistant:
+#          packages: !include_dir_named packages
+#   2. Copy this file to  /config/packages/flutlicht.yaml
+#   3. Search and replace in this file:
+#        sensor.my_gauge_water_level  ->  your water level sensor (unit: cm)
+#        weather.forecast_home        ->  your weather entity (if it has another name)
+#   4. Set mean low water and mean high water of your gauge (same unit as the sensor)
+#      in the two lines marked with  <-- EDIT  below.
+#   5. Restart Home Assistant.
+#
+# The entity names of the lamp below (number.flutlicht_...) match flutlicht.yaml
+# with the device name "flutlicht". If you renamed the device, replace them too.
+# After a restart the hour display starts once one high and one low water were seen
+# (at most about 12 hours).
+
+sensor:
+  - platform: derivative
+    name: Flutlicht water level change
+    source: sensor.my_gauge_water_level
+    unit_time: h
+    time_window: "00:30:00"
+
+input_datetime:
+  flutlicht_last_high_water:
+    name: Flutlicht last high water
+    has_date: true
+    has_time: true
+  flutlicht_last_low_water:
+    name: Flutlicht last low water
+    has_date: true
+    has_time: true
+
+automation:
+  - id: flutlicht_tide_and_moon
+    alias: Flutlicht tide and moon
+    description: Sets tide level, tide speed, moon phase and hours to the next tide turn on the lamp.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id:
+          - sensor.my_gauge_water_level
+          - sensor.flutlicht_water_level_change
+          - input_datetime.flutlicht_last_high_water
+          - input_datetime.flutlicht_last_low_water
+      - trigger: state
+        entity_id: number.flutlicht_tide_level
+        from: unavailable
+      - trigger: time_pattern
+        minutes: "/15"
+      - trigger: homeassistant
+        event: start
+    variables:
+      low_water: 300     # <-- EDIT: mean low water of your gauge (lamp shows 0 %)
+      high_water: 650    # <-- EDIT: mean high water of your gauge (lamp shows 100 %)
+      level: "{{ states('sensor.my_gauge_water_level') | float(-99999) }}"
+      rate: "{{ states('sensor.flutlicht_water_level_change') | float(0) }}"
+      # fastest change of a normal tide, about a quarter of the tidal range per hour
+      full_speed: "{{ (high_water - low_water) / 4 }}"
+      tide: 44714        # one tide = 12 h 25 min, in seconds
+      now_ts: "{{ as_timestamp(now()) }}"
+      hw: "{{ as_timestamp(states('input_datetime.flutlicht_last_high_water'), 0) }}"
+      lw: "{{ as_timestamp(states('input_datetime.flutlicht_last_low_water'), 0) }}"
+      to_hw: "{{ (tide - (now_ts - hw) % tide) / 3600 }}"
+      to_lw: "{{ (tide - (now_ts - lw) % tide) / 3600 }}"
+      fresh: "{{ hw > now_ts - 172800 and lw > now_ts - 172800 }}"
+    actions:
+      - alias: Moon phase (0 = new moon, 50 = full moon)
+        action: number.set_value
+        target:
+          entity_id: number.flutlicht_moon_phase
+        data:
+          value: "{{ ((((now_ts - 947182440) / 2551442.877) % 1) * 100) | round(0) }}"
+      - alias: Level and speed only with a valid reading
+        if:
+          - condition: template
+            value_template: "{{ level > -99999 }}"
+        then:
+          - action: number.set_value
+            target:
+              entity_id: number.flutlicht_tide_level
+            data:
+              value: "{{ [[((level - low_water) / (high_water - low_water) * 100) | round(0), 0] | max, 130] | min }}"
+          - action: number.set_value
+            target:
+              entity_id: number.flutlicht_tide_speed
+            data:
+              value: "{{ ([[rate / full_speed * 100, -100] | max, 100] | min / 5) | round(0) * 5 }}"
+      - alias: Hour display only with fresh data
+        if:
+          - condition: template
+            value_template: "{{ fresh }}"
+        then:
+          - action: number.set_value
+            continue_on_error: true
+            target:
+              entity_id: number.flutlicht_hours_to_tide_turn
+            data:
+              value: "{{ [[(to_hw if to_hw < to_lw else -to_lw) | round(1), -7] | max, 7] | min }}"
+          - action: switch.turn_on
+            continue_on_error: true
+            target:
+              entity_id: switch.flutlicht_hour_display_in_lettering
+        else:
+          - action: switch.turn_off
+            continue_on_error: true
+            target:
+              entity_id: switch.flutlicht_hour_display_in_lettering
+
+  - id: flutlicht_detect_high_and_low_water
+    alias: Flutlicht detect high and low water
+    description: >-
+      Remembers when high and low water last happened. When the level has been falling
+      by more than 8 cm/h for 5 minutes, high water was about 30 minutes earlier; when it
+      has been rising by more than 8 cm/h, low water was about 30 minutes earlier.
+      For a gauge with a small tidal range use smaller values than 8.
+    mode: queued
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.flutlicht_water_level_change
+        below: -8
+        for:
+          minutes: 5
+        id: high_water
+      - trigger: numeric_state
+        entity_id: sensor.flutlicht_water_level_change
+        above: 8
+        for:
+          minutes: 5
+        id: low_water
+    conditions:
+      - alias: Not after a restart or a sensor outage
+        condition: template
+        value_template: "{{ trigger.from_state is not none and trigger.from_state.state not in ['unavailable', 'unknown'] }}"
+    actions:
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: high_water
+            sequence:
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.flutlicht_last_high_water
+                data:
+                  timestamp: "{{ now().timestamp() - 1800 }}"
+          - conditions:
+              - condition: trigger
+                id: low_water
+            sequence:
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.flutlicht_last_low_water
+                data:
+                  timestamp: "{{ now().timestamp() - 1800 }}"
+
+  - id: flutlicht_sea_state_from_wind
+    alias: Flutlicht sea state from wind
+    description: Sets the sea state from wind and gusts (mean of both, 60 km/h = 100 %).
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: weather.forecast_home
+        attribute: wind_speed
+      - trigger: state
+        entity_id: weather.forecast_home
+        attribute: wind_gust_speed
+      - trigger: state
+        entity_id: number.flutlicht_sea_state
+        from: unavailable
+      - trigger: homeassistant
+        event: start
+    variables:
+      wind: "{{ state_attr('weather.forecast_home', 'wind_speed') | float(0) }}"
+      gust: "{{ state_attr('weather.forecast_home', 'wind_gust_speed') | float(wind) }}"
+    actions:
+      - action: number.set_value
+        target:
+          entity_id: number.flutlicht_sea_state
+        data:
+          value: "{{ [[((wind + gust) / 2 / 60 * 100) | round(0), 5] | max, 100] | min }}"

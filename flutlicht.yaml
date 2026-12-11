@@ -1,0 +1,519 @@
+# Flutlicht - tide lamp with moon phase (ESP32 + WS2812 LEDs, ESPHome, Home Assistant)
+# Moon 24 LEDs, water 3 x 12 = 36 LEDs, lettering 6 LEDs.
+#
+# How to use: create a new device in the ESPHome Device Builder and replace its
+# configuration with this file. Put your Wi-Fi name and password into secrets.yaml
+# (wifi_ssid, wifi_password). Change the pins below if you wire the lamp differently.
+#
+# Wiring: data in (DIN) of the first LED of each part -> 220 ohm resistor -> GPIO pin.
+#   Moon      first LED = bottom left (seen from the front)
+#   Water     first LED = left column, bottom
+#   Lettering first LED = right end (seen from the front)
+# +5 V and GND of all three parts go to the USB-C socket, the ESP32 is fed through VIN/GND.
+#
+# Entities in Home Assistant:
+#   Moon phase   0 = new moon, 25 = first quarter, 50 = full moon, 75 = last quarter
+#   Tide level   0 = mean low water, 100 = mean high water, above 105 = storm surge
+#   Tide speed   plus = water rises (dot runs up to the moon), minus = falls, 0 = slack water
+#   Sea state    0 = calm, 100 = rough
+#   Hours to tide turn  above 0 = hours until high water, below 0 = hours until low water
+#   Program      "Live" shows the values above, the others are ready-made demos
+# The file flutlicht_homeassistant.yaml feeds these values with real data.
+# (Comments inside the code are in German.)
+
+substitutions:
+  name: flutlicht
+  friendly_name: Flutlicht
+  pin_moon: GPIO5
+  pin_water: GPIO21
+  pin_lettering: GPIO19
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Flutlicht Fallback"
+
+captive_portal:
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: mond
+    name: "Moon"
+    pin: ${pin_moon}
+    num_leds: 24
+    rmt_symbols: 128   # RMT-Speicher: Summe aller drei darf 512 nicht ueberschreiten
+    chipset: WS2812
+    rgb_order: GRB
+    color_correct: [85%, 85%, 85%]   # begrenzt Strom und Waerme im geschlossenen Mond (mit Ausgleich max. ca. 0,7 A)
+    restore_mode: RESTORE_DEFAULT_ON
+    effects:
+      - addressable_lambda:
+          name: "Chase test"
+          update_interval: 200ms
+          lambda: |-
+            static int pos = 0;
+            if (initial_run) pos = 0;
+            it.all() = Color::BLACK;
+            it[pos] = Color(255, 255, 255);
+            pos = (pos + 1) % it.size();
+      - addressable_lambda:
+          name: "Phase"
+          update_interval: 100ms
+          lambda: |-
+            // Lage jeder LED in mm, Blick von vorn, Mitte des Mondes = 0/0
+            static const float X[24] = {-25.00f, -8.33f, 8.33f, 25.00f,
+                                        33.33f, 16.67f, 0.00f, -16.67f, -33.33f,
+                                        -41.67f, -25.00f, -8.33f, 8.33f, 25.00f, 41.67f,
+                                        33.33f, 16.67f, 0.00f, -16.67f, -33.33f,
+                                        -25.00f, -8.33f, 8.33f, 25.00f};
+            static const float Y[24] = {-38.00f, -38.00f, -38.00f, -38.00f,
+                                        -19.00f, -19.00f, -19.00f, -19.00f, -19.00f,
+                                        0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f,
+                                        19.00f, 19.00f, 19.00f, 19.00f, 19.00f,
+                                        38.00f, 38.00f, 38.00f, 38.00f};
+            // Ausgleich: LEDs in der Mitte dunkler, am Rand heller, damit der Mond gleichmaessig leuchtet
+            static const float A[24] = {0.94f, 0.76f, 0.76f, 0.94f,
+                                        0.94f, 0.30f, 0.31f, 0.30f, 0.94f,
+                                        1.00f, 0.30f, 0.57f, 0.57f, 0.30f, 1.00f,
+                                        0.94f, 0.30f, 0.31f, 0.30f, 0.94f,
+                                        0.94f, 0.76f, 0.76f, 0.94f};
+            const bool AUSGLEICH = true;
+            const float R = 50.0f;       // Radius des Lichtfensters
+            const float WEICH = 14.0f;  // Breite der Schattengrenze in mm (kleiner = schaerfer)
+            float p = id(g_phase) / 100.0f;      // kommt vom Programm (Live = Regler Mondphase)
+            if (std::isnan(p)) p = 0.25f;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+            float c = cosf(2.0f * 3.14159265f * p);
+            float anteil = (1.0f - c) * 0.5f;                 // beleuchteter Anteil 0..1
+            float gesamt = anteil * 8.0f;                     // nahe Neumond ganz ausblenden
+            if (gesamt > 1.0f) gesamt = 1.0f;
+            for (int i = 0; i < 24 && i < it.size(); i++) {
+              float hw = sqrtf(fmaxf(R * R - Y[i] * Y[i], 1.0f));
+              float f;
+              if (p <= 0.5f) f = (X[i] - c * hw) / WEICH + 0.5f;    // zunehmend: rechts hell
+              else           f = (-c * hw - X[i]) / WEICH + 0.5f;   // abnehmend: links hell
+              if (f < 0.0f) f = 0.0f;
+              if (f > 1.0f) f = 1.0f;
+              f = f * f * gesamt;
+              if (AUSGLEICH) f *= A[i];
+              it[i] = Color((uint8_t)(255 * f), (uint8_t)(225 * f), (uint8_t)(170 * f));
+            }
+
+  - platform: esp32_rmt_led_strip
+    id: wasser
+    name: "Water"
+    pin: ${pin_water}
+    num_leds: 36
+    rmt_symbols: 192   # RMT-Speicher: Summe aller drei darf 512 nicht ueberschreiten
+    chipset: WS2812
+    rgb_order: GRB
+    color_correct: [85%, 85%, 85%]
+    restore_mode: RESTORE_DEFAULT_ON
+    effects:
+      - addressable_lambda:
+          name: "Chase test"
+          update_interval: 200ms
+          lambda: |-
+            static int pos = 0;
+            if (initial_run) pos = 0;
+            it.all() = Color::BLACK;
+            it[pos] = Color(255, 255, 255);
+            pos = (pos + 1) % it.size();
+      - addressable_lambda:
+          name: "Level"
+          update_interval: 40ms
+          lambda: |-
+            const int N = 12;                 // LEDs je Reihe
+            const float BERG = 0.5f;          // Flutberg: Mitte so viele LEDs hoeher
+            static int schritt = 0;           // Lauflicht der Anziehung: so viele LEDs ueber dem Wasser
+            static uint32_t letzter = 0;
+            static float wp = 0.0f;           // Phase der Duenung
+            float pegel = id(g_pegel);        // 0 = NW, 100 = HW, darueber Sturmflut (kommt vom Programm)
+            float tempo = id(g_tempo);        // > 0 = Wasser laeuft auf
+            float sturm = id(g_sturm);        // 0..1
+            float see = id(g_see);            // Seegang 0 = glatte See, 1 = hohe Wellen
+            if (std::isnan(pegel)) pegel = 50.0f;
+            if (std::isnan(tempo)) tempo = 0.0f;
+            // Lauflicht in der mittleren Reihe: bei auflaufendem Wasser laeuft eine LED vom Wasser nach oben
+            // zum Mond, bei ablaufendem Wasser von oben herunter zum Wasser. Bei Stillwasser ist es aus.
+            int punkt_zeile = -1;
+            if (fabsf(tempo) >= 5.0f) {
+              // ms je LED: bei Regler "Attraction speed" 50 sind es 300 ms (schnelle Flut) bis 600 ms (langsame Flut)
+              float at = id(anziehung_tempo).state;
+              if (std::isnan(at)) at = 50.0f;
+              float faktor = 2.0f - at / 50.0f * 1.0f;                    // 0 -> 2x langsamer, 50 -> 1x, 100 -> sofort
+              if (faktor < 0.25f) faktor = 0.25f;
+              uint32_t dauer = (uint32_t) ((615.0f - 3.15f * fabsf(tempo)) * faktor);
+              if (millis() - letzter >= dauer) { letzter = millis(); schritt++; }
+              int start = (int) ceilf(2.0f + pegel / 100.0f * (N - 4) + BERG + 0.8f);   // erste LED ueber dem Wasser
+              int laenge = N - start;
+              if (schritt >= laenge + 4) schritt = 0;                     // oben angekommen: kurze Pause, dann von vorn
+              if (laenge >= 2 && schritt < laenge) punkt_zeile = (tempo > 0.0f) ? (start + schritt) : (N - 1 - schritt);
+            } else {
+              schritt = 0;
+            }
+            // Seegang: glatte See = flach und langsam, viel Wind = hoch und schnell
+            wp += 0.04f * 1.15f * (0.55f + 1.1f * see + 0.8f * sturm);
+            if (wp > 1884.9556f) wp -= 1884.9556f;            // 300 volle Umlaeufe, haelt die Zahl klein
+            float zeit = millis() / 1000.0f;
+            float hoehe = 0.2f + 1.7f * see + 1.0f * sturm;    // Wellenhoehe
+            float gischt = 0.25f + 1.5f * see + sturm;         // Helligkeit der Wellenkaemme
+            for (int i = 0; i < 3 * N && i < it.size(); i++) {
+              int spalte = i / N;                               // 0 links, 1 Mitte, 2 rechts
+              int zeile = (spalte == 1) ? (N - 1 - i % N) : (i % N);   // Mitte laeuft von oben nach unten
+              // Wasseroberflaeche: Duenung laeuft von links nach rechts, dazu eine langsame zweite Welle
+              float welle = hoehe * (0.45f * sinf(wp - spalte * 1.9f)
+                                   + 0.22f * sinf(wp * 0.41f + spalte * 1.2f + 1.0f));
+              // 0 % = NW-Marke (2 LEDs), 100 % = HW-Marke (10 LEDs), darueber Sturmflut
+              float ruhe = 2.0f + pegel / 100.0f * (N - 4) + (spalte == 1 ? BERG : 0.0f);
+              float stand = ruhe + welle;
+              float tiefe = stand - zeile;                      // so viele LEDs unter der Oberflaeche
+              float w = tiefe;                                  // 1 = ganz im Wasser, 0 = darueber
+              if (w < 0.0f) w = 0.0f;
+              if (w > 1.0f) w = 1.0f;
+              // Farbe: oben tuerkis, nach unten tiefer blau
+              float t = tiefe / 7.0f;
+              if (t < 0.0f) t = 0.0f;
+              if (t > 1.0f) t = 1.0f;
+              float r = 0.0f;
+              float g = 175.0f - 95.0f * t;
+              float b = 215.0f - 15.0f * t;
+              // Lichtflecken, die langsam durch das Wasser ziehen
+              float fleck = 0.86f + 0.14f * sinf(zeit * 0.9f + zeile * 0.75f - spalte * 1.4f)
+                                  * sinf(zeit * 0.31f + zeile * 0.4f + spalte * 2.3f);
+              r *= w * fleck; g *= w * fleck; b *= w * fleck;
+              // Heller Wellenkamm direkt an der Oberflaeche (bei Sturm mehr Gischt)
+              float d = tiefe - 0.6f;
+              float kamm = expf(-d * d / 0.5f) * (0.55f + 0.45f * sinf(wp - spalte * 1.9f)) * gischt;
+              if (kamm < 0.0f) kamm = 0.0f;
+              r += 70.0f * kamm; g += 60.0f * kamm; b += 40.0f * kamm;
+              if (spalte == 1 && zeile == punkt_zeile) {        // Lauflicht der Anziehung, Helligkeit ueber Regler
+                float ah = id(anziehung_hell).state;
+                if (std::isnan(ah)) ah = 35.0f;
+                ah /= 100.0f;
+                r = 255.0f * ah; g = 240.0f * ah; b = 200.0f * ah;
+              }
+              if (r > 255.0f) r = 255.0f;
+              if (g > 255.0f) g = 255.0f;
+              if (b > 255.0f) b = 255.0f;
+              it[i] = Color((uint8_t) r, (uint8_t) g, (uint8_t) b);
+            }
+
+  - platform: esp32_rmt_led_strip
+    id: schrift
+    name: "Lettering"
+    pin: ${pin_lettering}
+    num_leds: 6
+    rmt_symbols: 128   # RMT-Speicher: Summe aller drei darf 512 nicht ueberschreiten
+    chipset: WS2812
+    rgb_order: GRB
+    color_correct: [60%, 60%, 60%]
+    restore_mode: RESTORE_DEFAULT_ON
+    effects:
+      - addressable_lambda:
+          name: "Auto"
+          update_interval: 40ms
+          lambda: |-
+            // Normal ruhig weiss. Mit Stundenanzeige: jede LED steht fuer eine Stunde bis zum naechsten
+            // Hoch- oder Niedrigwasser, von links gezaehlt. Tuerkis = bis Hochwasser, warmweiss = bis Niedrigwasser.
+            // Bei Sturmflut pulsiert der Schriftzug rot.
+            float sturm = id(g_sturm);
+            float rest = id(g_rest);                   // > 0: Stunden bis HW, < 0: Stunden bis NW, NAN: keine Anzeige
+            float zeit = millis() / 1000.0f;
+            int n = it.size();
+            for (int i = 0; i < n; i++) {
+              float r = 255.0f, g = 255.0f, b = 255.0f;
+              if (!std::isnan(rest)) {
+                int platz = n - 1 - i;                 // LED 0 sitzt von vorn gesehen rechts, gezaehlt wird von links
+                float f = fabsf(rest) - platz;         // 1 = diese Stunde steht noch ganz aus
+                if (f < 0.0f) f = 0.0f;
+                if (f > 1.0f) f = 1.0f;
+                float hell = 0.10f + 0.90f * f;        // abgelaufene Stunden glimmen nur noch
+                if (rest > 0.0f) { r = 0.0f; g = 200.0f * hell; b = 235.0f * hell; }
+                else             { r = 255.0f * hell; g = 190.0f * hell; b = 110.0f * hell; }
+              }
+              float puls = 0.35f + 0.65f * (0.5f + 0.5f * sinf(zeit * 3.0f - i * 0.8f));
+              r = r * (1.0f - sturm) + 255.0f * puls * sturm;
+              g = g * (1.0f - sturm) + 20.0f * puls * sturm;
+              b = b * (1.0f - sturm);
+              it[i] = Color((uint8_t) r, (uint8_t) g, (uint8_t) b);
+            }
+      - addressable_lambda:
+          name: "Storm surge"
+          update_interval: 40ms
+          lambda: |-
+            float zeit = millis() / 1000.0f;
+            for (int i = 0; i < it.size(); i++) {
+              float f = 0.35f + 0.65f * (0.5f + 0.5f * sinf(zeit * 3.0f - i * 0.8f));
+              it[i] = Color((uint8_t)(255 * f), (uint8_t)(20 * f), 0);
+            }
+      - addressable_lambda:
+          name: "Waves"
+          update_interval: 40ms
+          lambda: |-
+            float zeit = millis() / 1000.0f;
+            for (int i = 0; i < it.size(); i++) {
+              float f = 0.6f + 0.4f * sinf(zeit * 0.8f - i * 0.9f);
+              it[i] = Color(0, (uint8_t)(150 * f), (uint8_t)(210 * f));
+            }
+
+number:
+  - platform: template
+    id: mondphase
+    name: "Moon phase"
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: pegel_regler
+    name: "Tide level"
+    min_value: 0
+    max_value: 130
+    step: 1
+    initial_value: 50
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: seegang
+    name: "Sea state"
+    icon: "mdi:waves"
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 40
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: anziehung_hell
+    name: "Attraction brightness"
+    icon: "mdi:brightness-6"
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 35
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: anziehung_tempo
+    name: "Attraction speed"
+    icon: "mdi:speedometer"
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 50
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: tide_rest
+    name: "Hours to tide turn"
+    icon: "mdi:timer-sand"
+    min_value: -7
+    max_value: 7
+    step: 0.1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: flut_tempo
+    name: "Tide speed"
+    min_value: -100
+    max_value: 100
+    step: 5
+    initial_value: 50
+    optimistic: true
+    restore_value: true
+
+switch:
+  - platform: template
+    id: stunden_an
+    name: "Hour display in lettering"
+    icon: "mdi:timer-outline"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+# ---------------------------------------------------------------------------
+# Programme: "Live" zeigt die echten Werte der Regler (spaeter aus Home Assistant),
+# die uebrigen sind fertige Vorfuehrungen. Auswahl in Home Assistant: "Program".
+# ---------------------------------------------------------------------------
+globals:
+  - id: g_prog
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: g_t0
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: g_pegel
+    type: float
+    restore_value: no
+    initial_value: '50.0'
+  - id: g_tempo
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+  - id: g_phase
+    type: float
+    restore_value: no
+    initial_value: '50.0'
+  - id: g_see
+    type: float
+    restore_value: no
+    initial_value: '0.4'
+  - id: g_rest
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: g_bereit
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: g_sturm
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+
+select:
+  - platform: template
+    id: programm
+    name: "Program"
+    icon: "mdi:play-box-multiple"
+    optimistic: true
+    restore_value: false
+    initial_option: "Live"
+    options:
+      - "Live"
+      - "Demo (everything in turn)"
+      - "Tides in time lapse"
+      - "Moon phases"
+      - "Spring tide and neap tide"
+      - "Sea state (calm to rough)"
+      - "Storm surge"
+    # Wichtig: on_value laeuft auch beim Einschalten, bevor die Lichter bereit sind.
+    # Deshalb hier nur Zahlen merken; die Effekte schaltet erst "set_action" (Auswahl von Hand)
+    # bzw. das Skript "effekte_ein" kurz nach dem Start.
+    on_value:
+      then:
+        - lambda: |-
+            id(g_prog) = (int) i;
+            id(g_t0) = millis();
+    set_action:
+      then:
+        - script.execute: effekte_ein
+
+script:
+  - id: effekte_ein
+    mode: restart
+    then:
+      - light.turn_on:
+          id: mond
+          effect: "Phase"
+      - light.turn_on:
+          id: wasser
+          effect: "Level"
+      - light.turn_on:
+          id: schrift
+          effect: "Auto"
+
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          const float ZWEI_PI = 6.2831853f;
+          int prog = id(g_prog);
+          float t = (millis() - id(g_t0)) / 1000.0f;      // Sekunden seit Programmstart
+          float pegel = 50.0f, tempo = 0.0f, phase = 50.0f, sturm = 0.0f, see = 0.4f, rest = NAN;
+          if (prog == 1) {                                // Vorfuehrung: 30 s Mond, 40 s Gezeiten, 48 s Spring/Nipp, 30 s Seegang, 36 s Sturmflut
+            t = fmodf(t, 184.0f);
+            if (t < 30.0f) prog = 3;
+            else if (t < 70.0f) { prog = 2; t -= 30.0f; }
+            else if (t < 118.0f) { prog = 4; t -= 70.0f; }
+            else if (t < 148.0f) { prog = 5; t -= 118.0f; }
+            else { prog = 6; t -= 148.0f; }
+          }
+          if (prog == 0) {                                // Live: Werte der Regler
+            pegel = id(pegel_regler).state;
+            tempo = id(flut_tempo).state;
+            phase = id(mondphase).state;
+            if (std::isnan(pegel)) pegel = 50.0f;
+            if (std::isnan(tempo)) tempo = 0.0f;
+            if (std::isnan(phase)) phase = 50.0f;
+            see = id(seegang).state / 100.0f;
+            if (std::isnan(see)) see = 0.4f;
+            sturm = (pegel - 105.0f) / 15.0f;
+            if (id(stunden_an).state) rest = id(tide_rest).state;   // > 0: Stunden bis HW, < 0: bis NW
+          } else if (prog == 2) {                         // Gezeiten im Zeitraffer: eine Tide in 40 s, Vollmond
+            float a = ZWEI_PI * t / 40.0f;
+            pegel = 50.0f - 50.0f * cosf(a);
+            tempo = 100.0f * sinf(a);
+            phase = 50.0f;
+            float u = fmodf(t, 40.0f);                    // Stundenanzeige im Zeitraffer: 20 s = 6 Stunden
+            rest = (u < 20.0f) ? (20.0f - u) / 20.0f * 6.0f : -(40.0f - u) / 20.0f * 6.0f;
+          } else if (prog == 3) {                         // Mondphasen: ein Mondumlauf in 30 s, Wasser ruht
+            phase = fmodf(t / 30.0f, 1.0f) * 100.0f;
+            pegel = 50.0f;
+            see = 0.15f;
+          } else if (prog == 4) {                         // Springtide und Nipptide: Mondumlauf in 48 s, Tide in 8 s
+            float p = fmodf(t / 48.0f, 1.0f);
+            float c = cosf(ZWEI_PI * p);
+            float hub = 22.0f + 33.0f * c * c;            // Voll- und Neumond: grosser Tidenhub, Halbmond: kleiner
+            float a = ZWEI_PI * t / 8.0f;
+            pegel = 50.0f - hub * cosf(a);
+            tempo = 100.0f * sinf(a) * hub / 55.0f;
+            phase = p * 100.0f;
+          } else if (prog == 5) {                         // Seegang: in 30 s von glatter See zu hohen Wellen und zurueck
+            see = 0.5f - 0.5f * cosf(ZWEI_PI * t / 30.0f);
+            pegel = 55.0f;
+          } else if (prog == 6) {                         // Sturmflut: 12 s steigen, 12 s oben, 12 s fallen
+            t = fmodf(t, 36.0f);
+            float k;
+            if (t < 12.0f) { k = t / 12.0f; tempo = 100.0f; }
+            else if (t < 24.0f) { k = 1.0f; tempo = 60.0f; }
+            else { k = 1.0f - (t - 24.0f) / 12.0f; tempo = -60.0f; }
+            k = k * k * (3.0f - 2.0f * k);                // weich anfahren und abbremsen
+            pegel = 60.0f + 68.0f * k + ((t >= 12.0f && t < 24.0f) ? 3.0f * sinf(t * 2.1f) : 0.0f);
+            sturm = (pegel - 95.0f) / 25.0f;
+            see = 0.4f + 0.6f * k;
+            phase = 50.0f;
+          }
+          if (sturm < 0.0f) sturm = 0.0f;
+          if (sturm > 1.0f) sturm = 1.0f;
+          if (see < 0.0f) see = 0.0f;
+          if (see > 1.0f) see = 1.0f;
+          // weiche Uebergaenge, damit beim Umschalten nichts springt
+          id(g_pegel) += (pegel - id(g_pegel)) * 0.2f;
+          id(g_sturm) += (sturm - id(g_sturm)) * 0.1f;
+          id(g_see) += (see - id(g_see)) * 0.05f;
+          id(g_tempo) = tempo;
+          id(g_rest) = rest;
+          if (fabsf(phase - id(g_phase)) > 50.0f) id(g_phase) = phase;   // Sprung ueber Neumond nicht glaetten
+          else id(g_phase) += (phase - id(g_phase)) * 0.2f;
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(g_bereit);'
+          then:
+            - lambda: 'id(g_bereit) = true;'
+            - script.execute: effekte_ein
