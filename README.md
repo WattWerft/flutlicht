@@ -23,6 +23,7 @@ sea state, storm surge), so the lamp also runs without any data.
 |---|---|
 | `flutlicht.yaml` | Complete ESPHome configuration for the ESP32 |
 | `flutlicht_homeassistant.yaml` | Home Assistant package: feeds the lamp with water level, moon phase, sea state and tide times |
+| `secrets.example.yaml` | The two entries the configuration expects in your ESPHome `secrets.yaml` |
 
 ## Hardware
 
@@ -53,10 +54,7 @@ After that, set the lamp's **Program** to **Live**.
 - The moon is limited in brightness on purpose, so the printed parts stay cool.
 - Written for ESPHome 2026.11 and an ESP32 dev board (esp-idf framework).
 
-## License
-
-The files in this repository are free to use and adapt for your own lamp.
-The 3D model itself is published on MakerWorld only, under the license stated there.
+License: CC BY-NC-SA 4.0
 
 ---
 
